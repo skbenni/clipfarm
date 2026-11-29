@@ -40,7 +40,8 @@ try {
     finally { $archiveStream.Dispose(); $sha256.Dispose() }
     if ($actualHash -ne $expectedHash) { throw "FFmpeg SHA-256 verification failed." }
 
-    Expand-Archive -LiteralPath $archivePath -DestinationPath $unpackDirectory -Force
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($archivePath, $unpackDirectory)
     $ffmpegPath = Get-ChildItem -LiteralPath $unpackDirectory -Filter "ffmpeg.exe" -File -Recurse | Select-Object -First 1
     if (-not $ffmpegPath) { throw "The FFmpeg archive does not contain ffmpeg.exe." }
     $binDirectory = $ffmpegPath.Directory.FullName
