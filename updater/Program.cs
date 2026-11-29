@@ -55,7 +55,7 @@ internal sealed class ChangedFile
 
 public sealed class UpdaterForm : Form
 {
-    private const string LatestReleaseUrl = "https://api.github.com/repos/testaccount2109/clipfarm/releases/latest";
+    private const string LatestReleaseUrl = "https://api.github.com/repos/skbenni/clipfarm/releases/latest";
     private const string RegistryInstallKey = "Software\\Clipfarm\\Updater";
     private readonly Label messageLabel;
     private readonly ProgressBar progressBar;

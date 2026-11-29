@@ -33,7 +33,7 @@ const logFile = path.join(logDirectory, "clipfarm.log");
 const configFile = path.join(dataDirectory, "engine-config.json");
 const allowedReplayLengths = [15, 30, 60, 120];
 const allowedResolutions = ["1920x1080", "2560x1440", "3840x2160"];
-const allowedFps = [60, 120];
+const allowedFps = [30, 60, 120];
 const allowedBitrates = ["18M", "28M", "45M"];
 const allowedEncoders = ["hevc_amf", "h264_amf"];
 const allowedQualities = ["performance", "balanced", "quality"];
@@ -43,10 +43,10 @@ const hotkeyPattern = /^(?:(?:CTRL|ALT|SHIFT|WIN)\+){0,3}(?:F(?:[1-9]|1[0-2])|[A
 const defaultEngineConfig = {
   replayLength: 30,
   resolution: "1920x1080",
-  fps: 60,
-  bitrate: "28M",
+  fps: 30,
+  bitrate: "18M",
   encoder: "hevc_amf",
-  quality: "balanced",
+  quality: "performance",
   captureMethod: "display",
   hotkeys: { save: "F8", toggle: "F9", microphone: "F10" },
   microphoneDevice: null,
@@ -76,12 +76,13 @@ function saveEngineConfig() {
 
 function normalizeEngineConfig(input = {}) {
   const next = { ...defaultEngineConfig, ...input };
+  const migrateCaptureProfile = Number(input.captureProfileVersion || 0) < 2;
   const migrateCapturePriority = Number(input.capturePriorityVersion || 0) < 1;
-  const useSystemAudio = Object.prototype.hasOwnProperty.call(input, "audioCaptureVersion") ? Boolean(next.gameAudio) : true;
+  const useSystemAudio = migrateCaptureProfile || !Object.prototype.hasOwnProperty.call(input, "audioCaptureVersion") ? true : Boolean(next.gameAudio);
   const hotkeys = { ...defaultEngineConfig.hotkeys, ...(input.hotkeys || {}) };
   if (!allowedReplayLengths.includes(Number(next.replayLength))) throw new Error("Replay-Länge muss 15, 30, 60 oder 120 Sekunden sein");
   if (!allowedResolutions.includes(String(next.resolution))) throw new Error("Auflösung wird nicht unterstützt");
-  if (!allowedFps.includes(Number(next.fps))) throw new Error("FPS muss 60 oder 120 sein");
+  if (!allowedFps.includes(Number(next.fps))) throw new Error("FPS muss 30, 60 oder 120 sein");
   if (!allowedBitrates.includes(String(next.bitrate))) throw new Error("Bitrate wird nicht unterstützt");
   if (!allowedEncoders.includes(String(next.encoder))) throw new Error("Nur AMD AMF Hardware-Encoding ist verfügbar");
   if (!allowedQualities.includes(String(next.quality))) throw new Error("Qualitäts-Preset wird nicht unterstützt");
@@ -99,15 +100,16 @@ function normalizeEngineConfig(input = {}) {
   return {
     replayLength: Number(next.replayLength),
     resolution: String(next.resolution),
-    fps: Number(next.fps),
-    bitrate: String(next.bitrate),
+    fps: migrateCaptureProfile ? 30 : Number(next.fps),
+    bitrate: migrateCaptureProfile ? "18M" : String(next.bitrate),
     encoder: String(next.encoder),
-    quality: String(next.quality),
-    captureMethod: String(next.captureMethod),
+    quality: migrateCaptureProfile ? "performance" : String(next.quality),
+    captureMethod: migrateCaptureProfile ? "display" : String(next.captureMethod),
     hotkeys,
-    microphoneDevice: next.microphoneDevice ? String(next.microphoneDevice) : null,
+    microphoneDevice: migrateCaptureProfile ? null : next.microphoneDevice ? String(next.microphoneDevice) : null,
     microphoneVolume: Number(next.microphoneVolume),
     gameAudio: useSystemAudio,
+    captureProfileVersion: 2,
     audioCaptureVersion: 1,
     separateTracks: Boolean(next.separateTracks),
     clipDirectory: path.resolve(String(next.clipDirectory)),
@@ -995,6 +997,10 @@ async function startCaptureInternal() {
   const childStdio = ["ignore", "ignore", "pipe", ...(audioInputCount ? ["pipe"] : [])];
   if (includeSystemAudio && includeMicrophone) childStdio.push("pipe");
   captureProcess = spawn(ffmpeg, args, { windowsHide: true, stdio: childStdio });
+  const ffmpegStarted = new Promise((resolve) => {
+    captureProcess.once("spawn", () => resolve(null));
+    captureProcess.once("error", resolve);
+  });
   const pid = captureProcess.pid;
   captureState.pid = pid;
   captureProcess.stderr.setEncoding("utf8");
@@ -1010,22 +1016,6 @@ async function startCaptureInternal() {
     sampleEngineMemory();
     applyCapturePriority(pid);
     logEvent("info", "capture engine running", { pid });
-    setTimeout(async () => {
-      if (captureProcess?.pid !== pid || captureState.state !== "running") return;
-      const playableSegment = await hasPlayableSegment();
-      if (captureProcess?.pid !== pid || captureState.state !== "running") return;
-      if (playableSegment) {
-        scheduleCaptureHealthCheck(pid);
-        return;
-      }
-      captureState.state = "error";
-      captureState.error = captureState.error || `FFmpeg hat innerhalb von ${CAPTURE_STARTUP_TIMEOUT_MS / 1000} Sekunden keinen gültigen Replay-Segmentpuffer erzeugt`;
-      logEvent("error", "capture engine produced no playable segment", {
-        pid, fps: engineConfig.fps, resolution: engineConfig.resolution, timeoutMs: CAPTURE_STARTUP_TIMEOUT_MS,
-        ffmpegError: captureState.error
-      });
-      captureProcess.kill("SIGINT");
-    }, CAPTURE_STARTUP_TIMEOUT_MS);
     setTimeout(() => { if (captureProcess?.pid === pid) restartAttempts = 0; }, 10000);
   });
   captureProcess.once("error", (error) => {
@@ -1065,7 +1055,27 @@ async function startCaptureInternal() {
       throw error;
     }
   }
-  return new Promise((resolve) => setTimeout(() => resolve(getCaptureState()), 350));
+  const startupError = await ffmpegStarted;
+  if (startupError) throw new Error(`FFmpeg konnte nicht gestartet werden: ${startupError.message}`);
+  const startupDeadline = Date.now() + CAPTURE_STARTUP_TIMEOUT_MS;
+  while (Date.now() < startupDeadline) {
+    if (captureProcess?.pid !== pid || captureState.state !== "running") {
+      throw new Error(captureState.error || "FFmpeg wurde während des Aufnahmestarts beendet.");
+    }
+    if (await hasPlayableSegment()) {
+      scheduleCaptureHealthCheck(pid);
+      return getCaptureState();
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  captureState.state = "error";
+  captureState.error = `FFmpeg hat innerhalb von ${CAPTURE_STARTUP_TIMEOUT_MS / 1000} Sekunden keinen gültigen Replay-Segmentpuffer erzeugt`;
+  logEvent("error", "capture engine produced no playable segment", {
+    pid, fps: engineConfig.fps, resolution: engineConfig.resolution, timeoutMs: CAPTURE_STARTUP_TIMEOUT_MS,
+    ffmpegError: captureState.error
+  });
+  captureProcess.kill("SIGINT");
+  throw new Error(captureState.error);
 }
 
 function stopCapture() {

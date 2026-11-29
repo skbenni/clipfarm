@@ -1,6 +1,6 @@
-# clipfarm
+# Clipfarm V2
 
-clipfarm is a Windows gaming-clip app built on Electron, HTML, CSS, and JavaScript. The desktop window contains the community feed, local clip library, and capture settings. The capture host, AMD AMF pipeline, tray, and global hotkeys continue to run independently of the visible UI.
+Clipfarm V2 is a Windows desktop-capture app built on Electron, HTML, CSS, and JavaScript. The desktop window contains the community feed, local clip library, and capture settings. The capture host, hardware-encoding pipeline, tray, and global hotkeys continue to run independently of the visible UI.
 
 ## Run on Windows
 
@@ -19,7 +19,7 @@ Create a Windows installer with:
 npm run build:win
 ```
 
-The NSIS installer is written to `release/clipfarm-Setup-<Version>.exe` and includes the Clipfarm Updater. Settings and logs are stored in the user's clipfarm application-data folder. Existing `engine-config.json` settings and a clip folder that still exists are carried over on first launch.
+The NSIS installer is written to `release/Clipfarm-V2-Setup-<Version>.exe` and includes the Clipfarm Updater, Windows audio bridge, and verified FFmpeg capture runtime. The installer build downloads FFmpeg and checks its published SHA-256 before packaging it, so the first capture does not need a separate FFmpeg download. Settings and logs are stored in the user's existing clipfarm application-data folder. Existing `engine-config.json` settings and a clip folder that still exists are carried over on first launch.
 
 At every installed Windows app start, Clipfarm checks the latest stable GitHub release. If a newer version is available, the bundled updater waits for Clipfarm and its local services to exit, verifies the app update archive against its SHA-256 file, replaces the installed application files, and restarts Clipfarm. It does not download or start the setup installer. Your account session, settings, upload queue, and clips stay in their existing user-data and clip folders. Open **Einstellungen → Info** to see the installed version, latest release, system details, and update status or to check manually. To publish a future Windows release, update the version in `package.json`, commit the change, and push the matching version tag; GitHub Actions builds and uploads the installer, the app update archive, the updater, and the installer and app-archive checksums.
 
@@ -51,7 +51,7 @@ The Electron desktop app binds its HTTP host to an ephemeral loopback port and l
 
 ## Requirements and limits
 
-When the replay buffer starts, clipfarm checks for FFmpeg with `gfxcapture`, FFprobe, AAC, MP4, and the CPU encoder. If no compatible build is installed, clipfarm downloads the official [Gyan FFmpeg Essentials build](https://www.gyan.dev/ffmpeg/builds/) and checks its published SHA-256 checksum before installing it in the user's application-data folder. An AMD AMF encoder is used when its driver works; otherwise clipfarm falls back to CPU encoding so clips can still be created on PCs without AMD graphics. The installer includes clipfarm's small WASAPI bridge; it does not need a virtual cable or an extra audio driver. The first automatic FFmpeg setup needs an internet connection.
+The installer build checks that FFmpeg has `gfxcapture`, FFprobe, AAC, MP4, and the CPU encoder before it can be packaged. An AMD AMF encoder is used when its driver works; otherwise Clipfarm falls back to CPU encoding so clips can still be created. The installer includes Clipfarm's WASAPI bridge and does not need a virtual cable or extra audio driver. On a fresh installation the default is the primary monitor at 1080p/30 FPS, with Windows output audio and the Windows default microphone. This favors low system load while recording the whole desktop, not just games. The user can raise the frame rate in settings.
 
 The replay ring stays on disk as short segments instead of retaining the video in RAM. FFmpeg input queues and the audio filter graph are kept deliberately small. RAM/CPU metrics include the Electron main host, FFmpeg, and the WASAPI helper, but not Chromium's UI renderer. GPU metrics may show `n/a` when Windows does not expose a GPU Engine counter for the capture process. Game detection uses process names and recognizes Minecraft Java only when its window title identifies Minecraft; a game must be running for a live detection check.
 

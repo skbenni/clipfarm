@@ -1,8 +1,8 @@
 {
   "name": "clipfarm",
-  "productName": "clipfarm",
+  "productName": "Clipfarm V2",
   "private": true,
-  "version": "1.0.8",
+  "version": "2.0.0",
   "description": "Windows-Gaming-Clips mit lokaler Capture-Engine",
   "type": "commonjs",
   "main": "electron-main.js",
@@ -10,9 +10,10 @@
     "start": "node server.js",
     "desktop": "electron .",
     "build:updater": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/build-updater.ps1",
-    "build:win": "npm run build:updater && electron-builder --win nsis --publish never",
-    "pack:win": "npm run build:updater && electron-builder --win dir",
-    "pack:update": "electron-builder --win dir --config.directories.output=release-update"
+    "prepare:capture-runtime": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/prepare-capture-runtime.ps1",
+    "build:win": "npm run prepare:capture-runtime && npm run build:updater && electron-builder --win nsis --publish never",
+    "pack:win": "npm run prepare:capture-runtime && npm run build:updater && electron-builder --win dir",
+    "pack:update": "npm run prepare:capture-runtime && electron-builder --win dir --config.directories.output=release-update"
   },
   "devDependencies": {
     "electron": "^44.5.1",
@@ -20,7 +21,8 @@
   },
   "build": {
     "appId": "de.clipfarm.desktop",
-    "productName": "clipfarm",
+    "productName": "Clipfarm V2",
+    "executableName": "clipfarm",
     "directories": {
       "output": "release"
     },
@@ -55,6 +57,10 @@
         "to": "clipfarm-audio.exe"
       },
       {
+        "from": "tools/ffmpeg/bin",
+        "to": "ffmpeg/bin"
+      },
+      {
         "from": "release/Clipfarm-Updater.exe",
         "to": "Clipfarm-Updater.exe"
       }
@@ -69,7 +75,7 @@
           ]
         }
       ],
-      "artifactName": "${productName}-Setup-${version}.${ext}"
+      "artifactName": "Clipfarm-V2-Setup-${version}.${ext}"
     },
     "nsis": {
       "include": "build/installer.nsh",
@@ -77,8 +83,8 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": false,
       "createStartMenuShortcut": false,
-      "shortcutName": "Clipfarm",
-      "menuCategory": "Clipfarm",
+      "shortcutName": "Clipfarm V2",
+      "menuCategory": "Clipfarm V2",
       "installerIcon": "desktop/branding/clipfarm.ico",
       "uninstallerIcon": "desktop/branding/clipfarm.ico",
       "installerSidebar": "desktop/branding/clipfarm-installer-sidebar.bmp",

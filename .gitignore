@@ -1,6 +1,8 @@
 # Dependencies and generated build output
 **/node_modules/
 /release*/
+/tools/ffmpeg/
+/tools/.ffmpeg-build/
 /desktop/Spool.App/bin/
 /desktop/Spool.App/obj/
 

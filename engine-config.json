@@ -1,10 +1,10 @@
 {
   "replayLength": 30,
   "resolution": "1920x1080",
-  "fps": 60,
-  "bitrate": "28M",
+  "fps": 30,
+  "bitrate": "18M",
   "encoder": "hevc_amf",
-  "quality": "balanced",
+  "quality": "performance",
   "captureMethod": "display",
   "hotkeys": {
     "save": "F8",
@@ -14,6 +14,7 @@
   "microphoneDevice": null,
   "microphoneVolume": 100,
   "gameAudio": true,
+  "captureProfileVersion": 2,
   "audioCaptureVersion": 1,
   "separateTracks": false,
   "clipDirectory": "",

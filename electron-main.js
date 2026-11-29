@@ -44,7 +44,7 @@ let community = null;
 let updateMonitorTimer = null;
 let updatePromptPromise = null;
 let promptedUpdateVersion = null;
-const latestReleaseUrl = "https://api.github.com/repos/testaccount2109/clipfarm/releases/latest";
+const latestReleaseUrl = "https://api.github.com/repos/skbenni/clipfarm/releases/latest";
 const startedHidden = process.argv.includes("--hidden");
 let updateState = {
   status: app.isPackaged && process.platform === "win32" ? "checking" : "development",
@@ -369,6 +369,10 @@ function prepareUserData() {
   process.env.CLIPFARM_AUDIO_HELPER = app.isPackaged
     ? path.join(process.resourcesPath, "clipfarm-audio.exe")
     : path.join(productRoot, "tools", "clipfarm-audio.exe");
+  const bundledFfmpeg = app.isPackaged
+    ? path.join(process.resourcesPath, "ffmpeg", "bin", "ffmpeg.exe")
+    : path.join(productRoot, "tools", "ffmpeg", "bin", "ffmpeg.exe");
+  if (fs.existsSync(bundledFfmpeg)) process.env.CLIPFARM_FFMPEG = bundledFfmpeg;
 }
 
 async function clearLegacyOfflineClipsOnce() {
@@ -715,7 +719,7 @@ function createSplashWindow() {
 
 function createMainWindow() {
   mainWindow = new BrowserWindow({
-    title: "clipfarm",
+    title: "Clipfarm V2",
     width: 1280,
     height: 840,
     minWidth: 1060,

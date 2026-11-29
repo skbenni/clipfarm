@@ -36,7 +36,7 @@ jobs:
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
           $expectedTag = "v$version"
           if ($env:GITHUB_REF_NAME -ne $expectedTag) { throw "Tag $env:GITHUB_REF_NAME must match package version $expectedTag" }
-          $installer = "release/clipfarm-Setup-$version.exe"
+          $installer = "release/Clipfarm-V2-Setup-$version.exe"
           if (-not (Test-Path -LiteralPath $installer)) { throw "Installer missing: $installer" }
           $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $(Split-Path -Leaf $installer)" | Set-Content -LiteralPath "$installer.sha256" -Encoding ascii
@@ -56,12 +56,12 @@ jobs:
         run: |
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
           gh release create $env:GITHUB_REF_NAME `
-            "release/clipfarm-Setup-$version.exe" `
-            "release/clipfarm-Setup-$version.exe.sha256" `
+            "release/Clipfarm-V2-Setup-$version.exe" `
+            "release/Clipfarm-V2-Setup-$version.exe.sha256" `
             "release/clipfarm-App-$version.zip" `
             "release/clipfarm-App-$version.zip.sha256" `
             "release/Clipfarm-Updater.exe" `
             --repo $env:GITHUB_REPOSITORY `
-            --title "Clipfarm $env:GITHUB_REF_NAME" `
+            --title "Clipfarm V2 $env:GITHUB_REF_NAME" `
             --generate-notes `
             --latest
