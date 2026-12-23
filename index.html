@@ -324,6 +324,13 @@
       <div class="playback-dialog-header"><div><span id="playbackKind">LOKALER CLIP</span><h2 id="playbackTitle"></h2></div><form method="dialog"><button class="icon-button" type="submit" aria-label="Wiedergabe schließen">Schließen</button></form></div>
       <video id="playbackVideo" controls playsinline preload="none"></video>
     </dialog>
+    <dialog class="playback-dialog rename-dialog" id="renameDialog" aria-labelledby="renameTitle">
+      <form method="dialog" id="renameForm">
+        <div class="playback-dialog-header"><div><h2 id="renameTitle">Clip umbenennen</h2></div></div>
+        <label class="profile-field">Neuer Name<input id="renameInput" type="text" maxlength="100" autocomplete="off" required /></label>
+        <div class="rename-dialog-actions"><button class="secondary-button" id="renameCancelButton" type="button">Abbrechen</button><button class="primary-button" type="submit" value="save">Speichern</button></div>
+      </form>
+    </dialog>
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
     <audio id="clipSuccessSound" src="./erfolgreich.mp3" preload="auto"></audio>
     <audio id="clipFailureSound" src="./failed.mp3" preload="auto"></audio>

@@ -164,8 +164,10 @@ function applyConfig(config) {
   for (const id of ["railToggleHotkey"]) if ($(id)) $(id).textContent = state.hotkeys.toggle;
   for (const id of ["microphoneQuickHotkey", "railMicHotkey"]) if ($(id)) $(id).textContent = state.hotkeys.microphone;
   if ($("microphoneVolumeSelect") && config.microphoneVolume !== undefined) $("microphoneVolumeSelect").value = String(config.microphoneVolume);
-  if ($("clipDirectoryInput") && config.clipDirectory) $("clipDirectoryInput").value = config.clipDirectory;
-  if ($("bufferDirectoryInput") && config.bufferDirectory) $("bufferDirectoryInput").value = config.bufferDirectory;
+  for (const [id, key] of [["clipDirectoryInput", "clipDirectory"], ["bufferDirectoryInput", "bufferDirectory"]]) {
+    // Polling calls this every two seconds; do not overwrite what is being typed.
+    if ($(id) && config[key] && document.activeElement !== $(id)) $(id).value = config[key];
+  }
   if ($("maxStorageSelect") && config.maxStorageGb !== undefined) $("maxStorageSelect").value = String(config.maxStorageGb);
   if ($("cleanupPolicySelect") && config.cleanupPolicy) $("cleanupPolicySelect").value = config.cleanupPolicy;
   for (const [id, key] of [["gameAudioSwitch", "gameAudio"], ["gameAudioSettingsSwitch", "gameAudio"], ["separateTracksSwitch", "separateTracks"]]) {
@@ -371,9 +373,9 @@ function renderLibrary() {
     action("In Windows öffnen", () => fileAction(clip, "open"));
     action("Im Ordner anzeigen", () => fileAction(clip, "reveal"));
     action("Umbenennen", async () => {
-      const nextName = window.prompt("Clip umbenennen", clip.name);
-      if (!nextName || !nextName.trim()) return;
-      try { await renameClipFile(clip, nextName.trim()); persistClips(); renderLibrary(); showToast("Clip umbenannt."); }
+      const nextName = await askClipName(clip.name);
+      if (!nextName || nextName === clip.name) return;
+      try { await renameClipFile(clip, nextName); persistClips(); renderLibrary(); showToast("Clip umbenannt."); }
       catch (error) { showToast(error.message); }
     });
     action("Löschen", async () => {
@@ -428,15 +430,17 @@ async function deleteClipFile(clip) {
   if (!response.ok) throw new Error(payload.error || "Löschen fehlgeschlagen");
 }
 
-function renameClip(id) {
-  const clip = state.clips.find((item) => item.id === id);
-  if (!clip) return;
-  const nextName = window.prompt("Clip umbenennen", clip.name);
-  if (!nextName || !nextName.trim()) return;
-  clip.name = nextName.trim();
-  persistClips();
-  renderLibrary();
-  showToast("Clip umbenannt.");
+// Electron does not support window.prompt.
+function askClipName(currentName) {
+  const dialog = $("renameDialog");
+  const input = $("renameInput");
+  input.value = currentName;
+  dialog.returnValue = "";
+  return new Promise((resolve) => {
+    dialog.addEventListener("close", () => resolve(dialog.returnValue === "save" ? input.value.trim() : ""), { once: true });
+    dialog.showModal();
+    input.select();
+  });
 }
 
 function removeClip(id) { state.clips = state.clips.filter((clip) => clip.id !== id); persistClips(); renderLibrary(); updateClipCount(); showToast("Clip aus der Bibliothek entfernt."); }
@@ -816,10 +820,10 @@ async function loadProfile() {
     state.profile = await window.clipfarmNative.getProfile();
     renderProfile(state.profile);
     $('profileSaveStatus').textContent = '';
-    await syncDiskClips();
   } catch (error) {
     $('profileSaveStatus').textContent = error.message || 'Profil konnte nicht geladen werden.';
   }
+  await syncDiskClips();
 }
 
 async function loadLibraryClips() {
@@ -898,7 +902,7 @@ async function savePrivacySettings() {
     renderProfile(state.profile);
     status.textContent = 'Einstellungen gespeichert.';
     await loadCommunityFeed();
-    if (state.profile.localOnly) await syncDiskClips();
+    await syncDiskClips();
   } catch (error) {
     status.textContent = error.message || 'Einstellungen konnten nicht gespeichert werden.';
     renderProfile(state.profile);
@@ -1199,6 +1203,7 @@ function handleUploadCommitted(result) {
     updateClipCount();
   }
   state.cloudLibraryLoading = false;
+  syncDiskClips();
   loadLibraryClips();
   loadCommunityFeed();
   if (result?.cleanupWarning) showToast(result.cleanupWarning);
@@ -1217,7 +1222,6 @@ async function signOut() {
 }
 async function syncDiskClips() {
   if (!window.location.protocol.startsWith("http")) return;
-  if (state.profile && !state.profile.localOnly) return;
   try {
     const response = await fetch("/api/clips", { cache: "no-store" });
     if (!response.ok) throw new Error("clip library unavailable");
@@ -1347,6 +1351,7 @@ $("gameAudioSwitch").addEventListener("click", () => updateEngineConfig("gameAud
 $("gameAudioSettingsSwitch").addEventListener("click", () => updateEngineConfig("gameAudio", !$("gameAudioSettingsSwitch").classList.contains("is-on")));
 $("separateTracksSwitch").addEventListener("click", () => updateEngineConfig("separateTracks", !$("separateTracksSwitch").classList.contains("is-on")));
 $("metricsToggle").addEventListener("click", () => { state.metricsOn = !state.metricsOn; $("metricGrid").hidden = !state.metricsOn; $("metricsToggle").textContent = state.metricsOn ? "Ausblenden" : "Einblenden"; });
+$("renameCancelButton").addEventListener("click", () => $("renameDialog").close());
 $("openSettingsButton").addEventListener("click", () => setView("settings"));
 $("clipSearch").addEventListener("input", renderLibrary);
 $("replayLengthSelect").addEventListener("change", (event) => updateEngineConfig("replayLength", Number(event.target.value)));
@@ -1531,7 +1536,10 @@ document.addEventListener("keydown", async (event) => {
 });
 
 window.clipfarmNative?.onStartupError((message) => showToast(message));
-window.clipfarmNative?.onClipOutcome((result) => playClipOutcome(result.outcome === "success", { notifyOverlay: false, message: result.message }));
+window.clipfarmNative?.onClipOutcome((result) => {
+  playClipOutcome(result.outcome === "success", { notifyOverlay: false, message: result.message });
+  if (result.outcome === "success") syncDiskClips();
+});
 window.clipfarmNative?.onUpdateAvailable((info) => { renderAppInfo(info); });
 window.clipfarmNative?.onUpdateState((info) => { renderAppInfo(info); });
 window.clipfarmNative?.onUploadUpdate(handleUploadUpdate);
