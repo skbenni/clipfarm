@@ -28,6 +28,8 @@ class CommunityService extends EventEmitter {
     this.accessExpiresAt = 0;
     this.refreshToken = null;
     this.restorePromise = null;
+    this.offline = false;
+    this.writeQueue = Promise.resolve();
     this.uploads = new Map();
     this.uploadWorker = null;
     this.retryTimer = null;
@@ -103,7 +105,18 @@ class CommunityService extends EventEmitter {
     }
   }
 
-  async persistSession() {
+  // Writes share one temporary file per target, so they must not overlap.
+  enqueueWrite(write) {
+    const result = this.writeQueue.then(write);
+    this.writeQueue = result.catch(() => {});
+    return result;
+  }
+
+  persistSession() {
+    return this.enqueueWrite(() => this.writeSession());
+  }
+
+  async writeSession() {
     await this.requireSecureStorage();
     const session = {
       accessToken: this.accessToken,
@@ -128,7 +141,8 @@ class CommunityService extends EventEmitter {
     this.accessExpiresAt = 0;
     this.refreshToken = null;
     this.restorePromise = null;
-    await this.removeStoredSession();
+    this.offline = false;
+    await this.enqueueWrite(() => this.removeStoredSession());
     this.emit("account", null);
     for (const item of this.uploads.values()) {
       item.status = "waiting-auth";
@@ -249,7 +263,9 @@ class CommunityService extends EventEmitter {
       headers: { ...(options.headers || {}), Authorization: "Bearer " + token }
     });
     try {
-      return await makeRequest();
+      const payload = await makeRequest();
+      this.offline = false;
+      return payload;
     } catch (error) {
       if (error.status !== 401) throw error;
       token = await this.refreshSession();
@@ -294,7 +310,7 @@ class CommunityService extends EventEmitter {
       this.refreshToken = previous.refreshToken;
       this.account = previous.user;
       if (previous.user) await this.persistSession().catch(() => {});
-      else await this.removeStoredSession();
+      else await this.enqueueWrite(() => this.removeStoredSession());
       throw error;
     }
   }
@@ -321,7 +337,9 @@ class CommunityService extends EventEmitter {
             await this.clearSession();
             return { user: null, offline: false };
           }
+          this.offline = true;
           this.emit("account", this.publicAccount());
+          this.processUploads(); // keeps retrying until the server is reachable again
           return { user: this.publicAccount(), offline: true };
         }
       } catch (error) {
@@ -333,7 +351,8 @@ class CommunityService extends EventEmitter {
   }
 
   async getAccount() {
-    if (this.account) return { user: this.publicAccount(), offline: false };
+    if (this.restorePromise) await this.restorePromise;
+    if (this.account) return { user: this.publicAccount(), offline: this.offline };
     return this.restoreSession();
   }
 
@@ -497,7 +516,11 @@ class CommunityService extends EventEmitter {
     });
   }
 
-  async persistUploads() {
+  persistUploads() {
+    return this.enqueueWrite(() => this.writeUploads());
+  }
+
+  async writeUploads() {
     const entries = [...this.uploads.values()].map((item) => ({
       id: item.id,
       fileName: item.fileName,
@@ -548,6 +571,7 @@ class CommunityService extends EventEmitter {
       filePath,
       sourceFile: realSourceFile,
       isNewCapture: isNewCapture === true,
+      ownerUserId: this.account?.id || null,
       title: this.cleanText(clip.name || path.basename(sourceFile, ".mp4"), 100) || "Spielmoment",
       game: this.cleanText(clip.game, 80) || "Unbekanntes Spiel",
       durationSeconds: Math.max(1, Math.min(86400, Math.round(Number(clip.seconds) || 1))),
