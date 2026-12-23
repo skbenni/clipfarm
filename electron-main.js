@@ -375,30 +375,6 @@ function prepareUserData() {
   if (fs.existsSync(bundledFfmpeg)) process.env.CLIPFARM_FFMPEG = bundledFfmpeg;
 }
 
-async function clearLegacyOfflineClipsOnce() {
-  const markerPath = path.join(app.getPath("userData"), "cloud-media-migration-v1.done");
-  if (fs.existsSync(markerPath)) return;
-  const config = await api("/api/config");
-  const configuredDirectory = String(config.config?.clipDirectory || "");
-  if (!path.isAbsolute(configuredDirectory)) {
-    throw new Error("Der Clip-Ordner konnte für die einmalige Cloud-Migration nicht sicher bestimmt werden.");
-  }
-  const clipDirectory = path.resolve(configuredDirectory);
-  if (clipDirectory === path.parse(clipDirectory).root) throw new Error("Der Clip-Ordner darf nicht auf einem Laufwerksstamm liegen.");
-  await fs.promises.mkdir(clipDirectory, { recursive: true });
-  for (const entry of await fs.promises.readdir(clipDirectory, { withFileTypes: true })) {
-    if (!entry.name.toLowerCase().endsWith(".mp4")) continue;
-    const target = path.join(clipDirectory, entry.name);
-    try {
-      const info = await fs.promises.lstat(target);
-      if (info.isFile() || info.isSymbolicLink()) await fs.promises.rm(target, { force: true });
-    } catch { /* A clip removed by another cleanup can be ignored. */ }
-  }
-  await fs.promises.rm(path.join(clipDirectory, ".thumbs"), { recursive: true, force: true });
-  // Keep queued cloud uploads so CommunityService can finish syncing them.
-  await fs.promises.writeFile(markerPath, new Date().toISOString(), { flag: "wx" });
-}
-
 function toElectronAccelerator(specification) {
   const parts = String(specification || "").toUpperCase().split("+").filter(Boolean);
   const key = parts.pop();
@@ -666,6 +642,12 @@ function registerGlobalHotkeys(hotkeys = {}) {
     return result;
   }
 
+  // On startup there is nothing to go back to, so keep the hotkeys that did work.
+  if (!Object.values(previous).some(Boolean)) {
+    activeHotkeys = candidate;
+    return { ...result, restored: false };
+  }
+
   const restored = attempt(previous);
   if (!restored.failed.length) activeHotkeys = previous;
   else activeHotkeys = {};
@@ -898,7 +880,6 @@ async function startClipfarm() {
   localHost = require("./server.js");
   const port = await localHost.startServer(0);
   baseUrl = `http://127.0.0.1:${port}`;
-  await clearLegacyOfflineClipsOnce();
   community = new CommunityService({
     safeStorage,
     sessionPath: sessionStorePath,
@@ -928,6 +909,8 @@ async function startClipfarm() {
     else notify("Clipfarm", "Dein Clip ist im Feed angekommen.");
   });
   await community.initialize();
+  // Restores the session so queued uploads continue even if the window stays hidden.
+  community.getAccount().catch(() => {});
   createClipOverlayWindow();
 
   const settings = await api("/api/config");
