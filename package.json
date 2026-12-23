@@ -10,9 +10,10 @@
     "start": "node server.js",
     "desktop": "electron .",
     "build:updater": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/build-updater.ps1",
+    "build:audio": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/build-audio-helper.ps1",
     "prepare:capture-runtime": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/prepare-capture-runtime.ps1",
-    "build:win": "npm run prepare:capture-runtime && npm run build:updater && electron-builder --win nsis --publish never",
-    "pack:win": "npm run prepare:capture-runtime && npm run build:updater && electron-builder --win dir",
+    "build:win": "npm run prepare:capture-runtime && npm run build:audio && npm run build:updater && electron-builder --win nsis --publish never",
+    "pack:win": "npm run prepare:capture-runtime && npm run build:audio && npm run build:updater && electron-builder --win dir",
     "pack:update": "npm run prepare:capture-runtime && electron-builder --win dir --config.directories.output=release-update"
   },
   "devDependencies": {
