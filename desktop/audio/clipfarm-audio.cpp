@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <audioclient.h>
 #include <mmdeviceapi.h>
+#include <initguid.h> // defines PKEY_Device_FriendlyName; MinGW has no library for it
 #include <functiondiscoverykeys_devpkey.h>
 #include <propvarutil.h>
 
@@ -21,6 +22,10 @@
 namespace {
 constexpr unsigned int kSampleRate = 48000;
 constexpr unsigned int kChannels = 2;
+constexpr DWORD kPollMs = 20;
+constexpr int kSilentPolls = 5;                    // 100 ms without a packet counts as silence
+constexpr long long kSilenceLagFrames = 2400;      // stay 50 ms behind the clock for late packets
+constexpr ULONGLONG kDefaultDeviceCheckMs = 2000;
 std::atomic<bool> g_stop{false};
 std::atomic<float> g_microphoneGain{1.0f};
 
@@ -167,6 +172,16 @@ bool SendAll(SOCKET socketHandle, const char* data, size_t size) {
   return offset == size;
 }
 
+bool SendSilence(SOCKET socketHandle, size_t frames) {
+  static const std::vector<float> silence(kSampleRate * kChannels, 0.0f);
+  while (frames > 0) {
+    const size_t count = (std::min)(frames, static_cast<size_t>(kSampleRate));
+    if (!SendAll(socketHandle, reinterpret_cast<const char*>(silence.data()), count * kChannels * sizeof(float))) return false;
+    frames -= count;
+  }
+  return true;
+}
+
 struct WorkerState {
   std::atomic<int> status{0}; // 0 starting, 1 ready, -1 failed
   std::string error;
@@ -270,29 +285,35 @@ void CaptureEndpoint(unsigned short port, bool loopback, std::string deviceId, W
   }
   worker->status.store(1);
 
+  // The raw stream has no timestamps and WASAPI loopback delivers no packets while nothing is
+  // playing, so gaps are filled with silence. Otherwise ffmpeg would stall or audio would drift.
+  LARGE_INTEGER frequency{};
+  LARGE_INTEGER startedAt{};
+  QueryPerformanceFrequency(&frequency);
+  QueryPerformanceCounter(&startedAt);
+  long long sentFrames = 0;
+  int silentPolls = 0;
+  const std::string openedId = EndpointId(device);
+  ULONGLONG nextDeviceCheck = GetTickCount64() + kDefaultDeviceCheckMs;
+
   std::vector<float> adjusted;
   if (!loopback) adjusted.reserve(kSampleRate * kChannels);
-  while (!g_stop.load()) {
-    const DWORD waitResult = WaitForSingleObject(eventHandle, 1000);
-    if (waitResult == WAIT_FAILED) break;
+  bool deviceLost = false;
+  bool disconnected = false;
+  while (!g_stop.load() && !deviceLost && !disconnected) {
+    if (WaitForSingleObject(eventHandle, kPollMs) == WAIT_FAILED) { deviceLost = true; break; }
     UINT32 packetFrames = 0;
-    if (FAILED(capture->GetNextPacketSize(&packetFrames))) break;
+    if (FAILED(capture->GetNextPacketSize(&packetFrames))) { deviceLost = true; break; }
+    silentPolls = packetFrames > 0 ? 0 : silentPolls + 1;
     while (packetFrames > 0 && !g_stop.load()) {
       BYTE* buffer = nullptr;
       UINT32 frames = 0;
       DWORD bufferFlags = 0;
-      if (FAILED(capture->GetBuffer(&buffer, &frames, &bufferFlags, nullptr, nullptr))) break;
+      if (FAILED(capture->GetBuffer(&buffer, &frames, &bufferFlags, nullptr, nullptr))) { deviceLost = true; break; }
       const size_t floatCount = static_cast<size_t>(frames) * kChannels;
       bool sent = true;
       if (bufferFlags & AUDCLNT_BUFFERFLAGS_SILENT) {
-        static const std::vector<float> silence(kSampleRate * kChannels, 0.0f);
-        size_t remaining = floatCount;
-        while (remaining > 0) {
-          const size_t count = (std::min)(remaining, silence.size());
-          sent = SendAll(socketHandle, reinterpret_cast<const char*>(silence.data()), count * sizeof(float));
-          if (!sent) break;
-          remaining -= count;
-        }
+        sent = SendSilence(socketHandle, frames);
       } else if (!loopback) {
         const float gain = (std::max)(0.0f, (std::min)(2.0f, g_microphoneGain.load()));
         adjusted.resize(floatCount);
@@ -303,10 +324,29 @@ void CaptureEndpoint(unsigned short port, bool loopback, std::string deviceId, W
         sent = SendAll(socketHandle, reinterpret_cast<const char*>(buffer), floatCount * sizeof(float));
       }
       capture->ReleaseBuffer(frames);
-      if (!sent) { g_stop.store(true); break; }
-      if (FAILED(capture->GetNextPacketSize(&packetFrames))) { g_stop.store(true); break; }
+      sentFrames += frames;
+      if (!sent) { disconnected = true; break; }
+      if (FAILED(capture->GetNextPacketSize(&packetFrames))) { deviceLost = true; break; }
+    }
+    if (deviceLost || disconnected) break;
+    if (silentPolls >= kSilentPolls) {
+      LARGE_INTEGER now{};
+      QueryPerformanceCounter(&now);
+      const double elapsedSeconds = static_cast<double>(now.QuadPart - startedAt.QuadPart) / static_cast<double>(frequency.QuadPart);
+      const long long missing = static_cast<long long>(elapsedSeconds * kSampleRate) - kSilenceLagFrames - sentFrames;
+      if (missing > 0) {
+        if (!SendSilence(socketHandle, static_cast<size_t>(missing))) { disconnected = true; break; }
+        sentFrames += missing;
+      }
+    }
+    // Windows keeps the old endpoint open when the user switches the output device.
+    if (loopback && GetTickCount64() >= nextDeviceCheck) {
+      nextDeviceCheck = GetTickCount64() + kDefaultDeviceCheckMs;
+      std::string defaultId;
+      if (GetDefaultEndpointId(eRender, defaultId) && defaultId != openedId) deviceLost = true;
     }
   }
+  if (deviceLost) worker->error = loopback ? "Das Windows-Ausgabegerät wurde gewechselt oder entfernt" : "Das Mikrofon wurde entfernt oder ist nicht mehr verfügbar";
   cleanup();
 }
 
@@ -343,23 +383,36 @@ int Capture(int systemPort, int microphonePort, const std::string& microphoneId,
     g_stop.store(true);
   } else {
     std::cout << "READY\n" << std::flush;
-    std::string command;
-    while (std::getline(std::cin, command)) {
-      if (command.rfind("gain ", 0) == 0) {
-        try {
-          const float gain = std::stof(command.substr(5));
-          g_microphoneGain.store((std::max)(0.0f, (std::min)(2.0f, gain)));
-        } catch (...) { /* Ignore malformed control input. */ }
+    // Reading stdin blocks, so it gets its own thread. This one notices when a worker stops,
+    // for example because the audio device was unplugged, and ends the process.
+    std::thread([] {
+      std::string command;
+      while (std::getline(std::cin, command)) {
+        if (command.rfind("gain ", 0) == 0) {
+          try {
+            const float gain = std::stof(command.substr(5));
+            g_microphoneGain.store((std::max)(0.0f, (std::min)(2.0f, gain)));
+          } catch (...) { /* Ignore malformed control input. */ }
+        }
       }
-    }
-    g_stop.store(true);
+      g_stop.store(true);
+    }).detach();
+    while (!g_stop.load()) Sleep(50);
   }
 
   if (systemThread.joinable()) systemThread.join();
   if (microphoneThread.joinable()) microphoneThread.join();
+  int exitCode = ready ? 0 : 3;
+  const std::string lost = !systemWorker.error.empty() ? systemWorker.error : microphoneWorker.error;
+  if (ready && !lost.empty()) {
+    std::cerr << "ERROR " << lost << '\n';
+    exitCode = 4;
+  }
   WSACleanup();
   CoUninitialize();
-  return ready ? 0 : 3;
+  std::cout.flush();
+  std::cerr.flush();
+  ExitProcess(static_cast<UINT>(exitCode)); // the stdin thread may still be blocked
 }
 } // namespace
 

@@ -48,7 +48,7 @@ public sealed class EngineSnapshot
     [JsonPropertyName("audioSource")] public string? AudioSource { get; set; }
     [JsonPropertyName("error")] public string? Error { get; set; }
     [JsonPropertyName("micEnabled")] public bool MicEnabled { get; set; } = true;
-    [JsonPropertyName("bufferSeconds")] public int BufferSeconds { get; set; }
+    [JsonPropertyName("bufferSeconds")] public double BufferSeconds { get; set; }
     [JsonPropertyName("bufferReady")] public bool BufferReady { get; set; }
     [JsonPropertyName("config")] public EngineConfig Config { get; set; } = new();
 }
@@ -87,9 +87,16 @@ public sealed class ClipEntry
     [JsonIgnore] public string FileSize => SizeBytes < 1_000_000 ? $"{SizeBytes / 1024d:0} KB" : $"{SizeBytes / 1_000_000d:0.0} MB";
 }
 
+public sealed class AudioDevice
+{
+    [JsonPropertyName("id")] public string Id { get; set; } = "";
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("isDefault")] public bool IsDefault { get; set; }
+}
+
 public sealed class AudioDevicesSnapshot
 {
-    [JsonPropertyName("devices")] public List<string> Devices { get; set; } = [];
+    [JsonPropertyName("devices")] public List<AudioDevice> Devices { get; set; } = [];
     [JsonPropertyName("selected")] public string? Selected { get; set; }
     [JsonPropertyName("wasapiLoopback")] public bool WasapiLoopback { get; set; }
 }

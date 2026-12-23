@@ -110,8 +110,8 @@ public partial class MainWindow : Window
                 return;
             }
             foreach (var device in audio.Devices)
-                MicrophoneCombo.Items.Add(new ComboBoxItem { Content = device, Tag = device });
-            SelectComboValue(MicrophoneCombo, _config.MicrophoneDevice ?? audio.Selected ?? audio.Devices[0]);
+                MicrophoneCombo.Items.Add(new ComboBoxItem { Content = device.Name, Tag = device.Id });
+            SelectComboValue(MicrophoneCombo, audio.Selected ?? audio.Devices[0].Id);
         }
         catch
         {
@@ -270,9 +270,6 @@ public partial class MainWindow : Window
         var next = !_engine.MicEnabled;
         try
         {
-            var hasLiveMicStream = _engine.State == "running" && !string.IsNullOrWhiteSpace(_engine.AudioSource) && _engine.AudioSource != "none";
-            if (hasLiveMicStream)
-                await FfmpegCommandClient.SendMicrophoneGainAsync(_host.AudioControlPort, next ? _config.MicrophoneVolume : 0);
             await _api.SetMicrophoneAsync(next);
             _engine.MicEnabled = next;
             UpdateReplayView();
