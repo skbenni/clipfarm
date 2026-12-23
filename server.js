@@ -1,4 +1,5 @@
 const http = require("node:http");
+const https = require("node:https");
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
@@ -142,6 +143,8 @@ let minimizedRetryTimer = null;
 let captureHealthTimer = null;
 let captureRequested = false;
 let shuttingDown = false;
+let captureStart = null; // { generation, promise } of the start in progress
+let captureGeneration = 0; // raised by every stop; a start from an older generation gives up
 let audioDevices = [];
 let audioDevicesAt = 0;
 let audioDiscoveryPromise = null;
@@ -152,6 +155,8 @@ let audioPipeSockets = [];
 let audioHelperReady = false;
 let clipsCache = [];
 let clipsCacheSignature = "";
+let clipMetadataCache = new Map();
+let clipListPromise = null;
 let clipSaveInFlight = null;
 let completedSegmentCache = [];
 let completedSegmentCacheDirectory = bufferDirectory;
@@ -713,18 +718,14 @@ function startAudioHelper(systemPort, microphonePort, microphoneId, gain) {
     let errorBuffer = "";
     let settled = false;
     const timeout = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      const error = new Error(errorBuffer.trim().replace(/^ERROR\s*/, "") || "Windows-Audioaufnahme wurde nicht rechtzeitig bereit.");
-      closeAudioPipeline();
-      reject(error);
+      finish(new Error(errorBuffer.trim().replace(/^ERROR\s*/, "") || "Windows-Audioaufnahme wurde nicht rechtzeitig bereit."));
     }, 10000);
     const finish = (error) => {
       if (settled) return;
       settled = true;
       clearTimeout(timeout);
       if (error) {
-        closeAudioPipeline();
+        if (audioHelperProcess === helper) closeAudioPipeline();
         reject(error);
       } else {
         audioHelperReady = true;
@@ -742,7 +743,7 @@ function startAudioHelper(systemPort, microphonePort, microphoneId, gain) {
     helper.stderr.on("data", (chunk) => { errorBuffer = `${errorBuffer}${chunk}`.slice(-1000); });
     helper.once("error", (error) => finish(error));
     helper.once("exit", (code) => {
-      if (audioHelperProcess !== helper) return;
+      if (audioHelperProcess !== helper) { finish(new Error("Windows-Audioaufnahme wurde beendet.")); return; }
       audioHelperProcess = null;
       audioHelperReady = false;
       if (!settled) finish(new Error(errorBuffer.trim().replace(/^ERROR\s*/, "") || `Windows-Audioaufnahme endete mit Code ${code}.`));
@@ -836,9 +837,27 @@ function scheduleCaptureHealthCheck(pid) {
 }
 
 async function startCapture() {
+  // A stopped start may still be unwinding; wait for it instead of running two at once.
+  while (captureStart && captureStart.generation !== captureGeneration) await captureStart.promise.catch(() => {});
+  if (captureStart) return captureStart.promise;
+  const start = { generation: captureGeneration };
+  captureStart = start;
+  start.promise = runCaptureStart(start.generation).finally(() => { if (captureStart === start) captureStart = null; });
+  return start.promise;
+}
+
+function assertCaptureStartCurrent(generation) {
+  if (generation !== captureGeneration || shuttingDown) throw new Error("Der Aufnahmestart wurde abgebrochen.");
+}
+
+async function runCaptureStart(generation) {
   try {
-    return await startCaptureInternal();
+    return await startCaptureInternal(generation);
   } catch (error) {
+    if (generation !== captureGeneration || shuttingDown) {
+      if (!captureProcess) closeAudioPipeline();
+      return getCaptureState();
+    }
     const message = String(error?.message || error || "Unbekannter Fehler beim Starten der Aufnahme");
     if (!captureProcess) {
       closeAudioPipeline();
@@ -860,8 +879,48 @@ async function startCapture() {
   }
 }
 
-async function startCaptureInternal() {
+function waitForExit(child, timeoutMs) {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(false), timeoutMs);
+    child.once("exit", () => { clearTimeout(timer); resolve(true); });
+  });
+}
+
+const enginePidFile = () => path.join(bufferDirectory, "ffmpeg.pid");
+
+// If Clipfarm crashed, its ffmpeg keeps recording into the same buffer. The PID may have been
+// reused, so only a process whose command line is an ffmpeg writing to this buffer is ended.
+async function stopOrphanedCapture() {
+  let pid;
+  try { pid = Number(fs.readFileSync(enginePidFile(), "utf8")); }
+  catch { return; }
+  if (Number.isSafeInteger(pid) && pid > 0) {
+    const commandLine = await new Promise((resolve) => {
+      execFile("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", `[Console]::OutputEncoding=[Text.Encoding]::UTF8; (Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CommandLine`], { windowsHide: true, timeout: 8000 }, (error, stdout) => resolve(error ? "" : String(stdout)));
+    });
+    if (/ffmpeg/i.test(commandLine) && commandLine.includes(path.join(bufferDirectory, "segments.ffconcat"))) {
+      try {
+        process.kill(pid, "SIGKILL");
+        logEvent("warn", "orphaned capture engine ended", { pid });
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      } catch (error) { logEvent("warn", "orphaned capture engine could not be ended", { pid, error: error.message }); }
+    }
+  }
+  fs.rmSync(enginePidFile(), { force: true });
+}
+
+async function startCaptureInternal(generation) {
   if (captureProcess && captureState.state === "running") return Promise.resolve(getCaptureState());
+  if (captureProcess) {
+    // A previous engine is still shutting down and would write into the same ring.
+    const previousProcess = captureProcess;
+    previousProcess.kill("SIGINT");
+    if (!(await waitForExit(previousProcess, 2000))) {
+      previousProcess.kill("SIGKILL");
+      if (!(await waitForExit(previousProcess, 3000))) throw new Error("Die vorherige Aufnahme konnte nicht beendet werden.");
+    }
+  }
   if (clipSaveInFlight) await clipSaveInFlight.catch(() => {});
   const { ffmpeg, encoders } = await ensureFfmpegRuntime();
   process.env.CLIPFARM_FFMPEG = ffmpeg;
@@ -905,6 +964,9 @@ async function startCaptureInternal() {
     }
   }
   const devices = await discoverAudioDevices();
+  assertCaptureStartCurrent(generation);
+  await stopOrphanedCapture();
+  assertCaptureStartCurrent(generation);
   const requestedMicrophone = process.env.CLIPFARM_MIC_DEVICE || engineConfig.microphoneDevice;
   const selectedMicrophone = devices.find((device) => device.id === requestedMicrophone || device.name === requestedMicrophone)
     || devices.find((device) => device.isDefault)
@@ -928,6 +990,7 @@ async function startCaptureInternal() {
     clearBufferSegments();
     if (includeSystemAudio) systemPort = await createAudioPipe(systemFd);
     if (includeMicrophone) microphonePort = await createAudioPipe(microphoneFd);
+    assertCaptureStartCurrent(generation);
   }
   fs.mkdirSync(bufferDirectory, { recursive: true });
   fs.mkdirSync(clipDirectory, { recursive: true });
@@ -996,36 +1059,43 @@ async function startCaptureInternal() {
   });
   const childStdio = ["ignore", "ignore", "pipe", ...(audioInputCount ? ["pipe"] : [])];
   if (includeSystemAudio && includeMicrophone) childStdio.push("pipe");
-  captureProcess = spawn(ffmpeg, args, { windowsHide: true, stdio: childStdio });
+  const child = spawn(ffmpeg, args, { windowsHide: true, stdio: childStdio });
+  captureProcess = child;
   const ffmpegStarted = new Promise((resolve) => {
-    captureProcess.once("spawn", () => resolve(null));
-    captureProcess.once("error", resolve);
+    child.once("spawn", () => resolve(null));
+    child.once("error", resolve);
   });
-  const pid = captureProcess.pid;
+  const pid = child.pid;
   captureState.pid = pid;
-  captureProcess.stderr.setEncoding("utf8");
-  captureProcess.stderr.on("data", (chunk) => {
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk) => {
+    if (captureProcess !== child) return;
     const message = String(chunk).trim();
     if (message && /warning|error|failed|invalid/i.test(message)) {
       captureState.error = message.slice(-500);
       logEvent("warn", "capture ffmpeg output", { pid, message: message.slice(-500) });
     }
   });
-  captureProcess.once("spawn", () => {
-    captureState.state = "running";
+  child.once("spawn", () => {
+    try { fs.writeFileSync(enginePidFile(), String(pid)); } catch { /* only needed after a crash */ }
+    if (captureState.state === "starting") captureState.state = "running";
     sampleEngineMemory();
     applyCapturePriority(pid);
     logEvent("info", "capture engine running", { pid });
     setTimeout(() => { if (captureProcess?.pid === pid) restartAttempts = 0; }, 10000);
   });
-  captureProcess.once("error", (error) => {
+  child.once("error", (error) => {
+    if (captureProcess !== child) return;
     captureState.state = "error";
     captureState.error = error.message;
     logEvent("error", "capture process error", { error: error.message });
     captureProcess = null;
     scheduleCaptureRestart(error.message);
   });
-  captureProcess.once("exit", (code, signal) => {
+  const pidFile = enginePidFile();
+  child.once("exit", (code, signal) => {
+    if (captureProcess !== child) return;
+    try { fs.rmSync(pidFile, { force: true }); } catch { /* checked again on the next start */ }
     if (captureHealthTimer) clearTimeout(captureHealthTimer);
     captureHealthTimer = null;
     const wasStopping = captureState.state === "stopping";
@@ -1047,10 +1117,11 @@ async function startCaptureInternal() {
       const gain = captureState.micEnabled ? engineConfig.microphoneVolume / 100 : 0;
       await startAudioHelper(systemPort, microphonePort, microphone, gain);
     } catch (error) {
+      if (captureProcess !== child || captureState.state === "stopping") throw error;
       captureState.state = "error";
       captureState.error = error.message;
       logEvent("error", "Windows-Audioaufnahme konnte nicht gestartet werden", { error: error.message });
-      captureProcess.kill("SIGINT");
+      child.kill("SIGINT");
       closeAudioPipeline();
       throw error;
     }
@@ -1074,13 +1145,18 @@ async function startCaptureInternal() {
     pid, fps: engineConfig.fps, resolution: engineConfig.resolution, timeoutMs: CAPTURE_STARTUP_TIMEOUT_MS,
     ffmpegError: captureState.error
   });
-  captureProcess.kill("SIGINT");
+  child.kill("SIGINT");
   throw new Error(captureState.error);
 }
 
 function stopCapture() {
   if (captureHealthTimer) clearTimeout(captureHealthTimer);
   captureHealthTimer = null;
+  captureGeneration += 1; // cancels a start that has not finished yet
+  if (restartTimer) clearTimeout(restartTimer);
+  restartTimer = null;
+  if (minimizedRetryTimer) clearTimeout(minimizedRetryTimer);
+  minimizedRetryTimer = null;
   if (!captureProcess) { closeAudioPipeline(); captureState = { ...captureState, state: "stopped", pid: null }; return Promise.resolve(getCaptureState()); }
   const processToStop = captureProcess;
   captureState.state = "stopping";
@@ -1103,7 +1179,7 @@ async function updateEngineConfig(patch = {}) {
   if (clipSaveInFlight) await clipSaveInFlight.catch(() => {});
   const captureFields = ["replayLength", "resolution", "fps", "bitrate", "encoder", "quality", "captureMethod", "microphoneDevice", "microphoneVolume", "gameAudio", "separateTracks", "bufferDirectory", "backgroundPriority"];
   const requiresRestart = captureFields.some((field) => previous[field] !== next[field]);
-  const wasRunning = Boolean(captureProcess);
+  const wasRunning = Boolean(captureProcess || captureStart);
   engineConfig = next;
   clipDirectory = engineConfig.clipDirectory;
   bufferDirectory = engineConfig.bufferDirectory;
@@ -1125,6 +1201,8 @@ async function updateEngineConfig(patch = {}) {
     bufferDirectory = previousBufferDirectory;
     saveEngineConfig();
     logEvent("error", "engine configuration restart failed", { error: error.message });
+    // The previous settings worked, so keep recording with them.
+    await startCapture().catch((restartError) => logEvent("error", "capture restart with previous settings failed", { error: restartError.message }));
     throw error;
   }
 }
@@ -1180,25 +1258,34 @@ function listSegments() {
   return segments.length ? segments.slice(-segmentCount) : useCompletedCache();
 }
 
-function safeFilePart(value) {
-  return String(value || "Game").replace(/[^a-z0-9 _-]/gi, "").trim().replace(/\s+/g, "_") || "Game";
+function safeFilePart(value, fallback = "Game") {
+  return String(value || "").replace(/[^\p{L}\p{N} _-]/gu, "").trim().replace(/\s+/g, "_") || fallback;
 }
+
+// Matches the names from uniqueClipPath. The clip folder may also hold the user's own videos.
+const generatedClipName = /_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:_\d+)?\.mp4$/i;
 
 function cleanupStorage() {
   if (engineConfig.cleanupPolicy === "never" || !fs.existsSync(clipDirectory)) return;
   const files = fs.readdirSync(clipDirectory)
-    .filter((name) => name.toLowerCase().endsWith(".mp4"))
-    .map((name) => {
+    .filter((name) => generatedClipName.test(name))
+    .flatMap((name) => {
       const file = path.join(clipDirectory, name);
-      const stat = fs.statSync(file);
-      return { file, size: stat.size, mtime: stat.mtimeMs };
+      try {
+        const stat = fs.statSync(file);
+        return [{ file, size: stat.size, mtime: stat.mtimeMs }];
+      } catch { return []; /* removed in the meantime */ }
     })
     .sort((a, b) => a.mtime - b.mtime);
   const limit = engineConfig.maxStorageGb * 1024 * 1024 * 1024;
   let total = files.reduce((sum, item) => sum + item.size, 0);
   while (total > limit && files.length > 1) {
     const oldest = files.shift();
-    fs.rmSync(oldest.file, { force: true });
+    try { fs.rmSync(oldest.file, { force: true }); }
+    catch (error) {
+      logEvent("warn", "old clip could not be removed", { file: oldest.file, error: error.message });
+      continue;
+    }
     total -= oldest.size;
     logEvent("info", "old clip removed by storage policy", { file: oldest.file, maxStorageGb: engineConfig.maxStorageGb });
   }
@@ -1233,6 +1320,7 @@ function resolveClipFile(filename) {
   const clipRoot = path.resolve(clipDirectory) + path.sep;
   const absolute = path.resolve(String(filename || ""));
   if (!absolute.startsWith(clipRoot) || !fs.existsSync(absolute)) throw new Error("clip file is outside the clip directory");
+  if (path.extname(absolute).toLowerCase() !== ".mp4") throw new Error("only MP4 clips are supported");
   return absolute;
 }
 
@@ -1337,7 +1425,9 @@ async function saveClipFile(seconds = 30, gameName = "Game", uploadId = null) {
       throw probeError;
     }
     const sizeBytes = fs.statSync(outputFile).size;
-    cleanupStorage();
+    // The clip is already safe on disk; a cleanup problem must not report it as failed.
+    try { cleanupStorage(); }
+    catch (error) { logEvent("warn", "storage cleanup failed", { error: error.message }); }
     logEvent("info", "clip saved", { file: outputFile, segments: segments.length, requestedSeconds, postRollSeconds });
     return { file: outputFile, game: gameName, ...metadata, sizeBytes };
   } finally {
@@ -1365,26 +1455,41 @@ function probeClip(filename) {
   });
 }
 
-async function listClips() {
+function listClips() {
+  if (!clipListPromise) clipListPromise = readClipLibrary().finally(() => { clipListPromise = null; });
+  return clipListPromise;
+}
+
+async function readClipLibrary() {
   if (!fs.existsSync(clipDirectory)) return [];
-  const files = fs.readdirSync(clipDirectory).filter((name) => name.toLowerCase().endsWith(".mp4")).map((name) => {
+  const files = fs.readdirSync(clipDirectory).filter((name) => name.toLowerCase().endsWith(".mp4")).flatMap((name) => {
     const file = path.join(clipDirectory, name);
-    const stat = fs.statSync(file);
-    return { name, file, stat };
-  });
-  const signature = files.map(({ name, stat }) => `${name}:${stat.size}:${stat.mtimeMs}`).join("|");
-  if (signature === clipsCacheSignature) return clipsCache;
-  const entries = await Promise.all(files.map(async ({ name, file, stat }) => {
     try {
-      const metadata = await probeClip(file);
-      return { file, name: path.basename(name, path.extname(name)), game: inferGameName(name), thumbnail: `/api/thumbnail?file=${encodeURIComponent(file)}`, savedAt: stat.mtime.toISOString(), sizeBytes: stat.size, ...metadata };
-    } catch (error) {
-      logEvent("warn", "invalid clip hidden from library", { file, error: error.message });
-      return null;
+      const stat = fs.statSync(file);
+      return [{ name, file, stat, key: `${file}:${stat.size}:${stat.mtimeMs}` }];
+    } catch { return []; /* removed in the meantime */ }
+  });
+  const signature = files.map(({ key }) => key).join("|");
+  if (signature === clipsCacheSignature) return clipsCache;
+  const metadataByKey = new Map(files.filter(({ key }) => clipMetadataCache.has(key)).map(({ key }) => [key, clipMetadataCache.get(key)]));
+  const pending = files.filter(({ key }) => !metadataByKey.has(key));
+  let complete = true;
+  const probeNext = async () => {
+    for (let item = pending.shift(); item; item = pending.shift()) {
+      try { metadataByKey.set(item.key, await probeClip(item.file)); }
+      catch (error) {
+        if (error.killed) complete = false; // timeout: says nothing about the file, so try again later
+        else metadataByKey.set(item.key, null);
+        logEvent("warn", error.killed ? "clip probe timed out" : "invalid clip hidden from library", { file: item.file, error: error.message });
+      }
     }
-  }));
-  clipsCache = entries.filter(Boolean);
-  clipsCacheSignature = signature;
+  };
+  await Promise.all(Array.from({ length: 4 }, probeNext));
+  clipMetadataCache = metadataByKey;
+  clipsCache = files.filter(({ key }) => metadataByKey.get(key)).map(({ name, file, stat, key }) => (
+    { file, name: path.basename(name, path.extname(name)), game: inferGameName(name), thumbnail: `/api/thumbnail?file=${encodeURIComponent(file)}`, savedAt: stat.mtime.toISOString(), sizeBytes: stat.size, ...metadataByKey.get(key) }
+  ));
+  if (complete) clipsCacheSignature = signature;
   return clipsCache;
 }
 
@@ -1421,14 +1526,33 @@ function serveStatic(response, urlPath) {
   });
 }
 
+// pipeline closes the file when the player disconnects; pipe() would keep the clip locked on Windows.
+function sendFile(response, file, options) {
+  pipeline(fs.createReadStream(file, options), response).catch(() => {});
+}
+
+// This API can delete and open files. Any website can send requests to 127.0.0.1, so only accept
+// our own page (Origin) and our own address (Host, against DNS rebinding).
+function isLocalRequest(request) {
+  const activePort = server.address()?.port;
+  const hosts = [`127.0.0.1:${activePort}`, `localhost:${activePort}`];
+  const { host, origin } = request.headers;
+  return hosts.includes(host) && (!origin || hosts.some((allowed) => origin === `http://${allowed}`));
+}
+
 const server = http.createServer((request, response) => {
-  const requestUrl = new URL(request.url, `http://${request.headers.host || "127.0.0.1"}`);
+  if (!isLocalRequest(request)) { sendJson(response, 403, { error: "forbidden" }); return; }
+  let requestUrl;
+  try {
+    requestUrl = new URL(request.url, "http://127.0.0.1");
+    decodeURIComponent(requestUrl.pathname);
+  } catch { sendJson(response, 400, { error: "invalid path" }); return; }
   if (request.method === "POST" && requestUrl.pathname === "/api/config") {
     readRequestBody(request).then((body) => updateEngineConfig(body)).then((engine) => sendJson(response, 200, { ok: true, config: engine.config, engine })).catch((error) => sendJson(response, 400, { ok: false, error: error.message, config: engineConfig, engine: getCaptureState() }));
     return;
   }
   if (request.method === "POST" && requestUrl.pathname === "/api/engine/start") { captureRequested = true; startCapture().then((state) => sendJson(response, 200, state)).catch((error) => sendJson(response, 500, { ...getCaptureState(), error: error.message })); return; }
-  if (request.method === "POST" && requestUrl.pathname === "/api/engine/stop") { captureRequested = false; if (minimizedRetryTimer) clearTimeout(minimizedRetryTimer); minimizedRetryTimer = null; stopCapture().then((state) => sendJson(response, 200, state)).catch((error) => sendJson(response, 500, { ...getCaptureState(), error: error.message })); return; }
+  if (request.method === "POST" && requestUrl.pathname === "/api/engine/stop") { captureRequested = false; stopCapture().then((state) => sendJson(response, 200, state)).catch((error) => sendJson(response, 500, { ...getCaptureState(), error: error.message })); return; }
   if (request.method === "POST" && requestUrl.pathname === "/api/clip/save") {
     readRequestBody(request).then((body) => saveClip(body.seconds || 30, body.game || gameCache.game || "Game", body.uploadId || null)).then((clip) => sendJson(response, 200, { ok: true, clip })).catch((error) => sendJson(response, 409, { ok: false, error: error.message }));
     return;
@@ -1450,9 +1574,13 @@ const server = http.createServer((request, response) => {
         return { ok: true };
       }
       if (requestUrl.pathname === "/api/file/rename") {
-        const nextName = `${safeFilePart(body.name)}.mp4`;
+        const baseName = safeFilePart(body.name, "");
+        if (!baseName) throw new Error("Der Name muss Buchstaben oder Zahlen enthalten.");
+        const nextName = `${baseName}.mp4`;
         const destination = path.join(path.dirname(file), nextName);
         if (!destination.startsWith(path.resolve(clipDirectory) + path.sep)) throw new Error("invalid destination");
+        // Changing only upper/lower case refers to the same file on Windows.
+        if (destination.toLowerCase() !== file.toLowerCase() && fs.existsSync(destination)) throw new Error("Ein Clip mit diesem Namen existiert bereits.");
         fs.renameSync(file, destination);
         clipsCacheSignature = "";
         return { ok: true, file: destination, name: path.basename(nextName, ".mp4") };
@@ -1482,7 +1610,7 @@ const server = http.createServer((request, response) => {
       const range = request.headers.range;
       if (!range) {
         response.writeHead(200, { "Content-Type": "video/mp4", "Content-Length": stat.size, "Accept-Ranges": "bytes", "Cache-Control": "no-store" });
-        fs.createReadStream(file).pipe(response);
+        sendFile(response, file);
         return;
       }
       const match = /^bytes=(\d*)-(\d*)$/.exec(range);
@@ -1505,7 +1633,7 @@ const server = http.createServer((request, response) => {
         "Accept-Ranges": "bytes",
         "Cache-Control": "no-store"
       });
-      fs.createReadStream(file, { start, end }).pipe(response);
+      sendFile(response, file, { start, end });
     } catch (error) { sendJson(response, 400, { error: error.message }); }
     return;
   }
@@ -1562,7 +1690,7 @@ async function shutdown() {
   clearInterval(memorySampleTimer);
   clearInterval(gpuSampleTimer);
   if (clipSaveInFlight) await clipSaveInFlight.catch(() => {});
-  if (captureProcess) await stopCapture();
+  if (captureProcess || captureStart) await stopCapture();
   logEvent("info", "clipfarm host shutting down");
   if (server.listening) {
     await new Promise((resolve) => {
