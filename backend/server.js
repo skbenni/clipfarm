@@ -410,6 +410,11 @@ async function uploadClip(request, response, user) {
   }
 }
 
+// pipeline closes the file when the client disconnects; pipe() would leak the handle.
+function sendFile(response, filename, options) {
+  pipeline(fs.createReadStream(filename, options), response).catch(() => {});
+}
+
 function streamMedia(request, response, row, viewerId) {
   const fileName = path.basename(row.media_file);
   if (fileName !== row.media_file) throw new ApiError(404, "Clip nicht gefunden.");
@@ -429,7 +434,7 @@ function streamMedia(request, response, row, viewerId) {
   if (!range) {
     response.writeHead(200, commonHeaders);
     if (request.method === "HEAD") response.end();
-    else fs.createReadStream(filename).pipe(response);
+    else sendFile(response, filename);
     return;
   }
   const match = /^bytes=(\d*)-(\d*)$/.exec(range);
@@ -451,7 +456,7 @@ function streamMedia(request, response, row, viewerId) {
     "Content-Range": "bytes " + start + "-" + end + "/" + stat.size
   });
   if (request.method === "HEAD") response.end();
-  else fs.createReadStream(filename, { start, end }).pipe(response);
+  else sendFile(response, filename, { start, end });
 }
 
 const rateLimits = new Map();
@@ -545,7 +550,7 @@ async function route(request, response, url) {
     const contentType = extension === ".png" ? "image/png" : extension === ".webp" ? "image/webp" : "image/jpeg";
     response.writeHead(200, { "Content-Type": contentType, "Content-Length": stat.size, "Cache-Control": "public, max-age=3600", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer" });
     if (request.method === "HEAD") response.end();
-    else fs.createReadStream(imagePath).pipe(response);
+    else sendFile(response, imagePath);
     return;
   }
   if (pathname === API_PREFIX + "/profile" && request.method === "GET") {
@@ -663,10 +668,10 @@ async function route(request, response, url) {
 }
 
 const server = http.createServer({ maxHeaderSize: 16 * 1024 }, (request, response) => {
-  response.on("finish", () => {
-    console.log(new Date().toISOString(), request.method, new URL(request.url, "http://localhost").pathname, response.statusCode);
-  });
   let url;
+  response.on("finish", () => {
+    console.log(new Date().toISOString(), request.method, url ? url.pathname : "(invalid URL)", response.statusCode);
+  });
   try { url = new URL(request.url, "http://localhost"); }
   catch {
     json(response, 400, { error: "Die Anfrageadresse ist ungültig." });
