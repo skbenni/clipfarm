@@ -46,6 +46,11 @@ public sealed class UpdateResult
     public bool Updated { get; set; }
 }
 
+internal sealed class RollbackFailedException : InvalidOperationException
+{
+    public RollbackFailedException(string message, Exception inner) : base(message, inner) { }
+}
+
 internal sealed class ChangedFile
 {
     public string Destination { get; set; }
@@ -63,10 +68,14 @@ public sealed class UpdaterForm : Form
     private readonly int parentProcessId;
     private Timer parentExitTimer;
     private DateTime parentWaitDeadline;
+    private DateTime childWaitDeadline = DateTime.MaxValue;
+    private readonly bool elevated;
+    private string installDirectory;
 
-    public UpdaterForm(int parentProcessId)
+    public UpdaterForm(int parentProcessId, bool elevated)
     {
         this.parentProcessId = parentProcessId;
+        this.elevated = elevated;
         Text = "Clipfarm Updater";
         Width = 500;
         Height = 170;
@@ -102,7 +111,7 @@ public sealed class UpdaterForm : Form
 
     private void BeginUpdate(object sender, EventArgs e)
     {
-        if (parentProcessId > 0 && IsProcessRunning(parentProcessId))
+        if (parentProcessId > 0 && (IsProcessRunning(parentProcessId) || IsClipfarmRunning()))
         {
             messageLabel.Text = "Warte, bis Clipfarm vollständig geschlossen ist …";
             parentWaitDeadline = DateTime.UtcNow.AddSeconds(90);
@@ -120,6 +129,9 @@ public sealed class UpdaterForm : Form
     {
         if (!IsProcessRunning(parentProcessId))
         {
+            // Electron child processes share the name and may outlive the main process briefly.
+            if (childWaitDeadline == DateTime.MaxValue) childWaitDeadline = DateTime.UtcNow.AddSeconds(10);
+            if (IsClipfarmRunning() && DateTime.UtcNow < childWaitDeadline) return;
             parentExitTimer.Stop();
             parentExitTimer.Dispose();
             parentExitTimer = null;
@@ -148,7 +160,6 @@ public sealed class UpdaterForm : Form
             return;
         }
 
-        string installDirectory;
         try
         {
             installDirectory = FindInstallDirectory();
@@ -160,11 +171,70 @@ public sealed class UpdaterForm : Form
             return;
         }
 
+        if (!elevated && !CanWriteTo(installDirectory))
+        {
+            RestartElevated();
+            return;
+        }
+
         worker.RunWorkerAsync(new UpdateRequest
         {
             InstallDirectory = installDirectory,
             InstalledVersion = ReadInstalledVersion(Path.Combine(installDirectory, "clipfarm.exe"))
         });
+    }
+
+    private static bool CanWriteTo(string directory)
+    {
+        try
+        {
+            string probe = Path.Combine(directory, ".clipfarm-update-" + Guid.NewGuid().ToString("N") + ".tmp");
+            using (new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose)) { }
+            return true;
+        }
+        catch (UnauthorizedAccessException) { return false; }
+        catch (IOException) { return true; /* not a permission problem; the update reports the real error */ }
+    }
+
+    // An installation for all users lives in Program Files and needs administrator rights.
+    private void RestartElevated()
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo(Application.ExecutablePath, "--elevated --wait-pid=" + parentProcessId)
+            {
+                UseShellExecute = true,
+                Verb = "runas"
+            });
+        }
+        catch (Win32Exception)
+        {
+            MessageBox.Show(this,
+                "Clipfarm ist für alle Benutzer installiert. Für das Update werden Administratorrechte benötigt.",
+                "Clipfarm-Updater", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            RestartClosedApp();
+        }
+        Close();
+    }
+
+    private void StartApp()
+    {
+        string appPath = Path.Combine(installDirectory, "clipfarm.exe");
+        // Explorer starts the app with the normal rights of the user, not with those of the updater.
+        ProcessStartInfo start = elevated
+            ? new ProcessStartInfo("explorer.exe", "\"" + appPath + "\"")
+            : new ProcessStartInfo(appPath);
+        start.WorkingDirectory = installDirectory;
+        start.UseShellExecute = true;
+        Process.Start(start);
+    }
+
+    // Clipfarm closed itself for this update, so bring it back even if nothing was installed.
+    private void RestartClosedApp()
+    {
+        if (parentProcessId <= 0 || String.IsNullOrEmpty(installDirectory) || IsClipfarmRunning()) return;
+        try { StartApp(); }
+        catch { /* the user can still start Clipfarm manually */ }
     }
 
     private void DownloadAndApplyUpdate(object sender, DoWorkEventArgs e)
@@ -250,6 +320,7 @@ public sealed class UpdaterForm : Form
         {
             messageLabel.Text = "Das Update konnte nicht abgeschlossen werden.";
             MessageBox.Show(this, e.Error.Message, "Clipfarm-Updater", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            if (!(e.Error is RollbackFailedException)) RestartClosedApp();
             Close();
             return;
         }
@@ -258,17 +329,14 @@ public sealed class UpdaterForm : Form
         if (!result.Updated)
         {
             messageLabel.Text = "Clipfarm ist bereits aktuell (" + result.TagName + ").";
+            RestartClosedApp();
             CloseAfterBriefMessage();
             return;
         }
 
         try
         {
-            Process.Start(new ProcessStartInfo(result.AppPath)
-            {
-                WorkingDirectory = Path.GetDirectoryName(result.AppPath),
-                UseShellExecute = true
-            });
+            StartApp();
             messageLabel.Text = "Clipfarm wurde auf " + result.TagName + " aktualisiert.";
             CloseAfterBriefMessage();
         }
@@ -475,7 +543,7 @@ public sealed class UpdaterForm : Form
             if (!RollBack(changedFiles))
             {
                 preserveBackups = true;
-                throw new InvalidOperationException("Das Update ist fehlgeschlagen und konnte nicht vollständig zurückgesetzt werden. Die Wiederherstellungsdateien liegen hier: " + backupDirectory, updateError);
+                throw new RollbackFailedException("Das Update ist fehlgeschlagen und konnte nicht vollständig zurückgesetzt werden. Die Wiederherstellungsdateien liegen hier: " + backupDirectory, updateError);
             }
             throw;
         }
@@ -636,15 +704,17 @@ public static class Program
     public static void Main(string[] args)
     {
         int parentProcessId = 0;
+        bool elevated = false;
         foreach (string argument in args)
         {
             const string prefix = "--wait-pid=";
             if (argument.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
                 Int32.TryParse(argument.Substring(prefix.Length), out parentProcessId);
+            if (String.Equals(argument, "--elevated", StringComparison.OrdinalIgnoreCase)) elevated = true;
         }
 
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
-        Application.Run(new UpdaterForm(parentProcessId));
+        Application.Run(new UpdaterForm(parentProcessId, elevated));
     }
 }
